@@ -278,13 +278,17 @@ def step_4_fill_company(elements, company_name):
         print("✗ 填写企业名称失败")
         return False
 
-def step_5_screenshot_and_recognize(elements):
+def step_5_screenshot_and_recognize(elements, company_name=""):
     """截图并识别验证码 - 通过浏览器截图获取验证码区域"""
     print("\n" + "=" * 70)
     print("步骤5: 截图识别验证码")
     print("=" * 70)
     
-    screenshot_path = "/tmp/court_captcha.png"
+    # 生成带时间戳和企业名称的截图路径
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    safe_name = re.sub(r'[^\w\u4e00-\u9fff]', '_', company_name) if company_name else "unknown"
+    screenshot_path = f"/tmp/court_captcha_{safe_name}_{timestamp}.png"
+    full_page_path = f"/tmp/court_fullpage_{safe_name}_{timestamp}.png"
     
     # 获取验证码图片元素的位置和src
     js_code = """
@@ -318,11 +322,11 @@ def step_5_screenshot_and_recognize(elements):
             time.sleep(0.5)
             
             # 截图整个页面
-            run_agent_browser(f'screenshot /tmp/full_page.png', check=False)
+            run_agent_browser(f'screenshot {full_page_path}', check=False)
             
             # 用 PIL 裁剪出验证码区域
             from PIL import Image
-            img = Image.open('/tmp/full_page.png')
+            img = Image.open(full_page_path)
             # 增加一些边距确保完整
             left = max(0, int(x) - 5)
             top = max(0, int(y) - 5)
@@ -443,7 +447,7 @@ def refresh_captcha(elements):
     return False
 
 
-def step_8_check_result(elements, company_name):
+def step_8_check_result(elements, company_name=""):
     """点击查询后判断结果，支持验证码错误重试（最多5次）"""
     max_retries = 5
     
@@ -455,21 +459,41 @@ def step_8_check_result(elements, company_name):
         # 等待页面响应（给结果页面加载时间）
         time.sleep(6)
         
-        # 重新获取 snapshot
-        result = run_agent_browser("snapshot -i --json")
-        if not result:
+        # 重新获取 snapshot（先获取完整内容，再获取交互元素）
+        result_full = run_agent_browser("snapshot --json")
+        result_interactive = run_agent_browser("snapshot -i --json")
+        
+        if not result_full:
             print("✗ 获取结果失败")
             if attempt < max_retries - 1:
                 continue
             return None, "error"
         
-        snapshot_text = result["data"].get("snapshot", "")
+        # 使用完整 snapshot 进行文本判断
+        full_snapshot_text = result_full["data"].get("snapshot", "")
+        # 使用交互 snapshot 获取 refs
+        interactive_snapshot_text = result_interactive["data"].get("snapshot", "") if result_interactive else ""
         
         # 调试：打印页面内容片段
-        print(f"页面内容片段: {snapshot_text[:300]}")
+        print(f"页面内容片段: {full_snapshot_text[:500]}")
         
-        # 情况1: 验证码错误 - 优先判断
-        if "验证码错误" in snapshot_text or "验证码已过期" in snapshot_text:
+        # 情况1: 查询成功但无数据（优先判断，避免与验证码错误混淆）
+        # 页面显示："在全国范围内没有找到相关的结果" 或类似文本
+        if "相关的结果" in full_snapshot_text and "没有找到" in full_snapshot_text:
+            print("✓ 查询成功：暂无执行信息")
+            return full_snapshot_text, "no_data"
+        
+        # 情况2: 查询成功，有执行信息
+        # 查询成功后页面会有"查看"链接和分页按钮
+        has_view_links = "查看" in interactive_snapshot_text
+        has_pagination = "首页" in interactive_snapshot_text or "上一页" in interactive_snapshot_text or "下一页" in interactive_snapshot_text
+        
+        if has_view_links and has_pagination:
+            print("✓ 查询成功：找到执行信息")
+            return full_snapshot_text, "has_data"
+        
+        # 情况3: 验证码错误
+        if "验证码错误" in full_snapshot_text or "验证码已过期" in full_snapshot_text:
             print(f"✗ 检测到验证码错误或已过期")
             
             if attempt < max_retries - 1:
@@ -480,7 +504,7 @@ def step_8_check_result(elements, company_name):
                     continue
                 
                 # 重新识别验证码
-                new_captcha = step_5_screenshot_and_recognize(elements)
+                new_captcha = step_5_screenshot_and_recognize(elements, company_name)
                 if not new_captcha:
                     continue
                 
@@ -498,28 +522,13 @@ def step_8_check_result(elements, company_name):
                 print(f"✗ 验证码错误，已达最大重试次数({max_retries}次)")
                 return snapshot_text, "captcha_error"
         
-        # 情况2: 查询成功，有执行信息（优先判断成功）
-        # 查询成功后页面会有"查看"链接和分页按钮
-        has_view_links = "查看" in snapshot_text
-        has_pagination = "首页" in snapshot_text or "上一页" in snapshot_text or "下一页" in snapshot_text
-        
-        if has_view_links and has_pagination:
-            print("✓ 查询成功：找到执行信息")
-            return snapshot_text, "has_data"
-        
-        # 情况3: 查询成功但无数据
-        # 页面显示："在全国范围内没有找到相关的结果" 或类似文本
-        if "没有找到" in snapshot_text and ("相关的结果" in snapshot_text or "范围内" in snapshot_text):
-            print("✓ 查询成功：暂无执行信息")
-            return snapshot_text, "no_data"
-        
         # 情况4: 页面还是表单（查询未生效）
         # 注意：查询后页面结构可能变化，需要更精确的判断
-        has_form = "被执行人姓名/名称:" in snapshot_text and "查询" in snapshot_text
+        has_form = "被执行人姓名/名称:" in interactive_snapshot_text and "查询" in interactive_snapshot_text
         # 检查是否没有结果表格的特征
-        has_result_table = "姓名" in snapshot_text and "案号" in snapshot_text
+        has_result_table = "姓名" in full_snapshot_text and "案号" in full_snapshot_text
         # 已经查询成功但无数据的情况（避免误判为页面未变化）
-        is_no_data = "相关的结果" in snapshot_text and "没有找到" in snapshot_text
+        is_no_data = "相关的结果" in full_snapshot_text and "没有找到" in full_snapshot_text
         
         if has_form and not has_result_table and not is_no_data:
             print("⚠ 页面未变化，查询未生效（可能验证码错误）")
@@ -535,7 +544,7 @@ def step_8_check_result(elements, company_name):
                     continue
                 
                 # 重新识别验证码
-                new_captcha = step_5_screenshot_and_recognize(elements)
+                new_captcha = step_5_screenshot_and_recognize(elements, company_name)
                 if not new_captcha:
                     continue
                 
@@ -557,15 +566,15 @@ def step_8_check_result(elements, company_name):
                 return snapshot_text, "no_change"
         
         # 情况5: 页面无交互元素（可能是查询结果页面加载中或无数据）
-        if "(no interactive elements)" in snapshot_text:
+        if "(no interactive elements)" in interactive_snapshot_text:
             print("⚠ 页面无交互元素，等待页面加载...")
             time.sleep(3)
             
-            # 重新获取 snapshot
+            # 重新获取完整 snapshot
             result = run_agent_browser("snapshot --json")
             if result and "data" in result:
                 full_snapshot = result["data"].get("snapshot", "")
-                print(f"完整页面内容片段: {full_snapshot[:300]}")
+                print(f"完整页面内容片段: {full_snapshot[:500]}")
                 
                 # 检查是否有"没有找到相关的结果"文本
                 if "相关的结果" in full_snapshot and "没有找到" in full_snapshot:
@@ -578,12 +587,12 @@ def step_8_check_result(elements, company_name):
                     return full_snapshot, "has_data"
             
             print("⚠ 页面加载后仍无法判断")
-            return snapshot_text, "unknown"
+            return full_snapshot_text, "unknown"
         
         # 未知情况
         print("⚠ 无法判断查询结果")
-        print(f"页面内容片段: {snapshot_text[:200]}")
-        return snapshot_text, "unknown"
+        print(f"页面内容片段: {full_snapshot_text[:500]}")
+        return full_snapshot_text, "unknown"
     
     return None, "max_retries"
 
@@ -742,7 +751,7 @@ def main():
             return
         
         # 步骤5: 截图识别验证码
-        captcha = step_5_screenshot_and_recognize(elements)
+        captcha = step_5_screenshot_and_recognize(elements, company_name)
         if not captcha:
             return
         
